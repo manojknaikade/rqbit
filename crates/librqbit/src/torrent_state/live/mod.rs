@@ -717,6 +717,28 @@ impl TorrentStateLive {
         self.stats.have_bytes.load(Ordering::Relaxed)
     }
 
+    /// How many connected peers have each piece, one count per piece.
+    pub fn piece_availability(&self) -> Vec<u16> {
+        let total = self.lengths.total_pieces() as usize;
+        let mut counts = vec![0u16; total];
+        for peer in self.peers.states.iter() {
+            if let PeerState::Live(live) = peer.value().get_state() {
+                for i in live.bitfield.iter_ones().take_while(|&i| i < total) {
+                    counts[i] = counts[i].saturating_add(1);
+                }
+            }
+        }
+        counts
+    }
+
+    /// The indexes of the pieces being downloaded right now.
+    pub fn inflight_pieces(&self) -> Vec<u32> {
+        self.lock_read("inflight_pieces")
+            .get_pieces()
+            .map(|p| p.inflight_pieces().map(|i| i.get()).collect())
+            .unwrap_or_default()
+    }
+
     pub fn get_hns(&self) -> Option<HaveNeededSelected> {
         self.lock_read("get_hns")
             .get_chunks()
@@ -1033,6 +1055,10 @@ impl TorrentStateLive {
 }
 
 const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
+
+// How long a peer may keep us choked before its slot goes to a waiting peer (when the
+// connection limit is reached).
+const CHOKED_TURNOVER: Duration = Duration::from_secs(90);
 
 struct PeerFlowControl {
     i_am_choked: bool,
@@ -1705,7 +1731,25 @@ impl PeerHandler {
             }
 
             update_interest(self, true)?;
-            aframe!(self.wait_for_request_slot()).await;
+            // A peer that keeps us choked holds a connection slot without sending anything.
+            // When every slot is taken and other peers wait to be tried, let it go (it is
+            // tried again later, after its backoff) so that a peer that sends can come in.
+            if aframe!(tokio::time::timeout(
+                CHOKED_TURNOVER,
+                self.wait_for_request_slot()
+            ))
+            .await
+            .is_err()
+            {
+                let choked = self.lock_flow_control("choked turnover").i_am_choked;
+                let others_wait = self.state.peers.stats.queued.load(Ordering::Relaxed) > 0;
+                let full = self.state.peer_semaphore.available_permits() == 0;
+                if choked && others_wait && full {
+                    debug!("peer kept us choked while others wait for a slot, disconnecting");
+                    return Ok(());
+                }
+                continue;
+            }
 
             // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
             let new_piece_notify = self.state.new_pieces_notify.notified();

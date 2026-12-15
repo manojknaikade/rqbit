@@ -92,7 +92,7 @@ impl Request {
                 w.extend_from_slice(&fields.event.to_be_bytes())?;
                 w.extend_from_slice(&0u32.to_be_bytes())?; // ip address 0
                 w.extend_from_slice(&fields.key.to_be_bytes())?;
-                w.extend_from_slice(&(-1i32).to_be_bytes())?; // num want -1
+                w.extend_from_slice(&(crate::tracker_comms::NUMWANT as i32).to_be_bytes())?; // num want
                 w.extend_from_slice(&fields.port.to_be_bytes())?;
             }
         }

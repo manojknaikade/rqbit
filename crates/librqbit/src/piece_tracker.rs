@@ -95,6 +95,11 @@ impl PieceTracker {
         }
     }
 
+    /// The pieces being downloaded right now.
+    pub fn inflight_pieces(&self) -> impl Iterator<Item = ValidPieceIndex> + '_ {
+        self.inflight.keys().copied()
+    }
+
     /// Read-only access to the underlying ChunkTracker.
     pub fn chunks(&self) -> &ChunkTracker {
         &self.chunks

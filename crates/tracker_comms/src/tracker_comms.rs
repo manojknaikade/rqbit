@@ -26,6 +26,9 @@ use crate::tracker_comms_udp;
 use crate::tracker_comms_udp::UdpTrackerClient;
 use librqbit_core::hash_id::Id20;
 
+/// How many peers to ask each tracker for. Without it most trackers send 50 or fewer.
+pub(crate) const NUMWANT: usize = 200;
+
 pub struct TrackerComms {
     info_hash: Id20,
     peer_id: Id20,
@@ -296,7 +299,7 @@ impl TrackerComms {
             no_peer_id: false,
             event,
             ip: None,
-            numwant: None,
+            numwant: Some(NUMWANT),
             key: Some(self.key),
             trackerid: None,
         };
