@@ -11,6 +11,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    sync::atomic::{AtomicU16, Ordering},
     time::{Duration, Instant},
 };
 
@@ -65,10 +66,77 @@ where
     pub random_order: Option<&'a [u8]>,
     /// File metadata for iterating pieces.
     pub file_infos: &'a FileInfos,
+    /// How many connected peers have each piece, indexed by piece. Used to prefer rare
+    /// pieces; missing entries count as 0, so an empty slice keeps the plain order.
+    pub availability: &'a [AtomicU16],
     /// Returns true if the peer has the given piece.
     pub peer_has_piece: P,
     /// Returns true if the piece can be stolen (e.g., not locked for writing).
     pub can_steal: S,
+}
+
+/// In in-order mode, how many of the next pieces (in download order) the peer has are
+/// considered; the rarest of them is taken. Small, so playback stays nearly sequential.
+pub const IN_ORDER_RAREST_WINDOW: usize = 8;
+
+fn availability_of(availability: &[AtomicU16], piece: ValidPieceIndex) -> u16 {
+    availability
+        .get(piece.get_usize())
+        .map_or(0, |a| a.load(Ordering::Relaxed))
+}
+
+/// The rarest of the first `window` candidates. Ties go to the earliest, so with no
+/// availability data this is the first candidate.
+fn rarest_in_window(
+    candidates: impl Iterator<Item = ValidPieceIndex>,
+    availability: &[AtomicU16],
+    window: usize,
+) -> Option<ValidPieceIndex> {
+    let mut best: Option<(u16, ValidPieceIndex)> = None;
+    for piece in candidates.take(window) {
+        let count = availability_of(availability, piece);
+        if best.is_none_or(|(c, _)| count < c) {
+            best = Some((count, piece));
+            if count == 0 {
+                break;
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Picks, from the pieces offered, one with the lowest (rank, availability), uniformly
+/// at random among ties (reservoir sampling).
+#[derive(Default)]
+struct RarestPick {
+    best: Option<(u8, u16, ValidPieceIndex)>,
+    ties: u32,
+}
+
+impl RarestPick {
+    /// True if a piece of this rank can't win; lets the caller skip it cheaply.
+    fn rank_is_worse(&self, rank: u8) -> bool {
+        self.best.is_some_and(|(r, _, _)| rank > r)
+    }
+
+    fn offer(&mut self, rank: u8, piece: ValidPieceIndex, availability: &[AtomicU16]) {
+        use rand::RngExt;
+        let count = availability_of(availability, piece);
+        match self.best {
+            Some((r, c, _)) if (rank, count) > (r, c) => return,
+            Some((r, c, _)) if (rank, count) == (r, c) => {}
+            _ => self.ties = 0,
+        }
+        // The n-th tied candidate replaces the pick with chance 1/n.
+        self.ties += 1;
+        if self.ties == 1 || rand::rng().random_range(0..self.ties) == 0 {
+            self.best = Some((rank, count, piece));
+        }
+    }
+
+    fn finish(self) -> Option<ValidPieceIndex> {
+        self.best.map(|(_, _, p)| p)
+    }
 }
 
 /// Coordinates piece download state.
@@ -161,15 +229,13 @@ impl PieceTracker {
 
         // Then check naturally ordered queued pieces
         // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight)
-        let queued: Vec<_> = self
+        let candidates = self
             .chunks
             .iter_queued_pieces(req.file_priorities, req.file_infos)
-            .collect();
-
-        for piece in queued {
-            if (req.peer_has_piece)(piece) {
-                return self.reserve_piece(piece, req.peer);
-            }
+            .filter(|p| (req.peer_has_piece)(*p));
+        if let Some(piece) = rarest_in_window(candidates, req.availability, IN_ORDER_RAREST_WINDOW)
+        {
+            return self.reserve_piece(piece, req.peer);
         }
 
         // 3. Try steal with 3x threshold (moderately slow peer)
@@ -180,8 +246,8 @@ impl PieceTracker {
         AcquireResult::NoneAvailable
     }
 
-    /// A uniformly random queued piece the peer has, among those in the files of the
-    /// lowest rank that has any.
+    /// The least available queued piece the peer has, among those in the files of the
+    /// lowest rank that has any. Ties are broken uniformly at random.
     fn pick_random<I, P, S>(
         &self,
         req: &AcquireRequest<I, P, S>,
@@ -192,25 +258,15 @@ impl PieceTracker {
         P: Fn(ValidPieceIndex) -> bool,
         S: Fn(ValidPieceIndex) -> bool,
     {
-        use rand::RngExt;
-        let mut rng = rand::rng();
-        let mut best: Option<(u8, ValidPieceIndex)> = None;
-        let mut seen = 0u32;
+        let mut pick = RarestPick::default();
         for (file, piece) in self.chunks.iter_queued_pieces_with_file(req.file_infos) {
             let rank = ranks.get(file).copied().unwrap_or(0);
-            if best.is_some_and(|(r, _)| rank > r) || !(req.peer_has_piece)(piece) {
+            if pick.rank_is_worse(rank) || !(req.peer_has_piece)(piece) {
                 continue;
             }
-            if best.is_none_or(|(r, _)| rank < r) {
-                seen = 0;
-            }
-            // Reservoir sampling: the n-th candidate replaces the pick with chance 1/n.
-            seen += 1;
-            if rng.random_range(0..seen) == 0 {
-                best = Some((rank, piece));
-            }
+            pick.offer(rank, piece, req.availability);
         }
-        best.map(|(_, p)| p)
+        pick.finish()
     }
 
     /// Reserve a piece: remove from queue, add to inflight.
@@ -445,6 +501,7 @@ mod tests {
             file_priorities: &file_priorities,
             random_order: None,
             file_infos: &file_infos,
+            availability: &[],
             peer_has_piece: |_| true, // Peer has all pieces
             can_steal: |_| true,
         });
@@ -479,6 +536,7 @@ mod tests {
             file_priorities: &file_priorities,
             random_order: None,
             file_infos: &file_infos,
+            availability: &[],
             peer_has_piece: |p| p.get() >= 2,
             can_steal: |_| true,
         });
@@ -508,6 +566,7 @@ mod tests {
             file_priorities: &file_priorities,
             random_order: None,
             file_infos: &file_infos,
+            availability: &[],
             peer_has_piece: |_| true,
             can_steal: |_| true,
         });
@@ -542,6 +601,7 @@ mod tests {
             file_priorities: &file_priorities,
             random_order: None,
             file_infos: &file_infos,
+            availability: &[],
             peer_has_piece: |_| true,
             can_steal: |_| true,
         });
@@ -571,6 +631,7 @@ mod tests {
             file_priorities: &file_priorities,
             random_order: None,
             file_infos: &file_infos,
+            availability: &[],
             peer_has_piece: |p| p == piece, // Only has the failed piece
             can_steal: |_| true,
         });
@@ -601,6 +662,7 @@ mod tests {
             file_priorities: &file_priorities,
             random_order: None,
             file_infos: &file_infos,
+            availability: &[],
             peer_has_piece: |_| true,
             can_steal: |_| true,
         }) {
@@ -614,6 +676,7 @@ mod tests {
             file_priorities: &file_priorities,
             random_order: None,
             file_infos: &file_infos,
+            availability: &[],
             peer_has_piece: |_| true,
             can_steal: |_| true,
         }) {
@@ -629,6 +692,7 @@ mod tests {
             file_priorities: &file_priorities,
             random_order: None,
             file_infos: &file_infos,
+            availability: &[],
             peer_has_piece: |_| true,
             can_steal: |_| true,
         }) {
@@ -669,6 +733,7 @@ mod tests {
             file_priorities: &file_priorities,
             random_order: None,
             file_infos: &file_infos,
+            availability: &[],
             peer_has_piece: |_| true,
             can_steal: |_| true,
         });
@@ -679,6 +744,7 @@ mod tests {
             file_priorities: &file_priorities,
             random_order: None,
             file_infos: &file_infos,
+            availability: &[],
             peer_has_piece: |_| true,
             can_steal: |_| true,
         });
@@ -697,6 +763,7 @@ mod tests {
             file_priorities: &file_priorities,
             random_order: None,
             file_infos: &file_infos,
+            availability: &[],
             peer_has_piece: |_| true,
             can_steal: |_| true,
         });
@@ -736,6 +803,7 @@ mod tests {
             file_priorities: &file_priorities,
             random_order: None,
             file_infos: &file_infos,
+            availability: &[],
             peer_has_piece: |_| true,
             can_steal: |_| true,
         });
@@ -763,6 +831,7 @@ mod tests {
             file_priorities: &file_priorities,
             random_order: None,
             file_infos: &file_infos,
+            availability: &[],
             peer_has_piece: |_| false, // Peer has nothing
             can_steal: |_| true,
         });
@@ -812,6 +881,7 @@ mod tests {
             file_priorities: &file_priorities,
             random_order: None,
             file_infos: &file_infos,
+            availability: &[],
             peer_has_piece: |_| true,
             can_steal: |_| true,
         }) {
@@ -829,6 +899,7 @@ mod tests {
             file_priorities: &file_priorities,
             random_order: None,
             file_infos: &file_infos,
+            availability: &[],
             peer_has_piece: |_| true,
             can_steal: |_| true,
         }) {
@@ -852,6 +923,7 @@ mod tests {
             file_priorities: &file_priorities,
             random_order: None,
             file_infos: &file_infos,
+            availability: &[],
             peer_has_piece: |p| p.get() == 4, // Peer B only has piece 4
             can_steal: |_| true,
         });
@@ -902,6 +974,7 @@ mod tests {
             file_priorities: &file_priorities,
             random_order: Some(ranks),
             file_infos,
+            availability: &[],
             peer_has_piece: |_| true,
             can_steal: |_| false,
         }) {
@@ -939,5 +1012,108 @@ mod tests {
             std::iter::from_fn(|| acquire_random(&mut tracker, &file_infos, &[1, 0])).collect();
         assert!(got[..5].iter().all(|p| (5..10).contains(p)), "{got:?}");
         assert!(got[5..].iter().all(|p| (0..5).contains(p)), "{got:?}");
+    }
+
+    fn avail(counts: &[u16]) -> Vec<AtomicU16> {
+        counts.iter().map(|&c| AtomicU16::new(c)).collect()
+    }
+
+    fn acquire_with(
+        tracker: &mut PieceTracker,
+        file_infos: &FileInfos,
+        random_order: Option<&[u8]>,
+        availability: &[AtomicU16],
+        peer_has_piece: impl Fn(ValidPieceIndex) -> bool,
+    ) -> Option<u32> {
+        let file_priorities = make_default_file_priorities(file_infos);
+        match tracker.acquire_piece(AcquireRequest {
+            peer: peer(1),
+            peer_avg_time: None,
+            priority_pieces: std::iter::empty(),
+            file_priorities: &file_priorities,
+            random_order,
+            file_infos,
+            availability,
+            peer_has_piece,
+            can_steal: |_| false,
+        }) {
+            AcquireResult::Reserved(p) => Some(p.get()),
+            AcquireResult::NoneAvailable => None,
+            r => panic!("unexpected {r:?}"),
+        }
+    }
+
+    #[test]
+    fn test_in_order_takes_rarest_in_window() {
+        // In-order goes 0, 19 (first and last), then 1, 2, 3, ...: the window of 8
+        // is 0, 19, 1..=6. Piece 3 is the rarest in it; 15 is rarer but outside.
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(20));
+        let file_infos = make_test_file_infos(20);
+        let mut counts = [5u16; 20];
+        counts[3] = 1;
+        counts[15] = 0;
+        let availability = avail(&counts);
+        let pick =
+            |t: &mut PieceTracker| acquire_with(t, &file_infos, None, &availability, |_| true);
+        assert_eq!(pick(&mut tracker), Some(3));
+        // Ties go to the earliest in order.
+        assert_eq!(pick(&mut tracker), Some(0));
+        assert_eq!(pick(&mut tracker), Some(19));
+        assert_eq!(pick(&mut tracker), Some(1));
+    }
+
+    #[test]
+    fn test_in_order_window_counts_only_pieces_peer_has() {
+        // The peer lacks 1..=6, so its window is 0, 19, 7..=12.
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(20));
+        let file_infos = make_test_file_infos(20);
+        let mut counts = [5u16; 20];
+        counts[4] = 1; // rarest overall, but the peer doesn't have it
+        counts[12] = 2;
+        counts[13] = 2; // as rare, but past the window
+        let availability = avail(&counts);
+        let got = acquire_with(&mut tracker, &file_infos, None, &availability, |p| {
+            !(1..=6).contains(&p.get())
+        });
+        assert_eq!(got, Some(12));
+        assert_eq!(IN_ORDER_RAREST_WINDOW, 8);
+    }
+
+    #[test]
+    fn test_random_order_takes_rarest_within_lowest_rank() {
+        // File a (pieces 0..5) has rank 0, file b (5..10) rank 1. b's pieces are
+        // rarer, but rank comes first.
+        let availability = avail(&[5, 5, 3, 5, 5, 1, 1, 1, 1, 1]);
+        let mut seconds = HashSet::new();
+        for _ in 0..30 {
+            let (mut tracker, file_infos) = two_file_setup();
+            let got: Vec<u32> = std::iter::from_fn(|| {
+                acquire_with(
+                    &mut tracker,
+                    &file_infos,
+                    Some(&[0, 1]),
+                    &availability,
+                    |_| true,
+                )
+            })
+            .collect();
+            assert_eq!(got[0], 2, "{got:?}");
+            assert!(got[..5].iter().all(|p| (0..5).contains(p)), "{got:?}");
+            assert!(got[5..].iter().all(|p| (5..10).contains(p)), "{got:?}");
+            seconds.insert(got[1]);
+        }
+        // Ties among 0, 1, 3, 4 are broken at random.
+        assert!(seconds.len() > 1, "{seconds:?}");
+    }
+
+    #[test]
+    fn test_random_order_rarest_among_pieces_peer_has() {
+        let (mut tracker, file_infos) = two_file_setup();
+        let availability = avail(&[1, 4, 4, 2, 4, 1, 1, 1, 1, 1]);
+        // Rank 0 everywhere: 0 and 5..10 are rarest, but the peer has only 1..5.
+        let got = acquire_with(&mut tracker, &file_infos, Some(&[]), &availability, |p| {
+            (1..5).contains(&p.get())
+        });
+        assert_eq!(got, Some(3));
     }
 }

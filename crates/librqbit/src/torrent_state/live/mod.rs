@@ -258,12 +258,7 @@ impl TorrentStateLive {
         let state = Arc::new(TorrentStateLive {
             shared: paused.shared.clone(),
             metadata: paused.metadata.clone(),
-            peers: PeerStates {
-                session_stats: session_stats.peers.clone(),
-                stats: Default::default(),
-                states: Default::default(),
-                live_outgoing_peers: Default::default(),
-            },
+            peers: PeerStates::new(session_stats.peers.clone(), lengths.total_pieces() as usize),
             _locked: RwLock::new(TorrentStateLocked {
                 pieces: Some(PieceTracker::new(paused.chunk_tracker)),
                 file_priorities,
@@ -719,16 +714,11 @@ impl TorrentStateLive {
 
     /// How many connected peers have each piece, one count per piece.
     pub fn piece_availability(&self) -> Vec<u16> {
-        let total = self.lengths.total_pieces() as usize;
-        let mut counts = vec![0u16; total];
-        for peer in self.peers.states.iter() {
-            if let PeerState::Live(live) = peer.value().get_state() {
-                for i in live.bitfield.iter_ones().take_while(|&i| i < total) {
-                    counts[i] = counts[i].saturating_add(1);
-                }
-            }
-        }
-        counts
+        self.peers
+            .availability()
+            .iter()
+            .map(|a| a.load(Ordering::Relaxed))
+            .collect()
     }
 
     /// The indexes of the pieces being downloaded right now.
@@ -1508,6 +1498,7 @@ impl PeerHandler {
                     file_priorities,
                     random_order: random_order.as_deref(),
                     file_infos: &self.state.metadata.file_infos,
+                    availability: self.state.peers.availability(),
                     peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
                     can_steal: |p| {
                         self.state.per_piece_locks[p.get_usize()]
@@ -1597,8 +1588,8 @@ impl PeerHandler {
                 if live.bitfield.is_empty() {
                     live.bitfield = make_piece_bitfield(&self.state.lengths);
                 }
-                match live.bitfield.get_mut(have as usize) {
-                    Some(mut v) => *v = true,
+                match self.state.peers.on_live_have(live, have as usize) {
+                    Some(()) => {}
                     None => {
                         warn!(
                             id = self.state.shared.id,
