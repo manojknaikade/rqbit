@@ -253,6 +253,9 @@ impl TorrentStateLive {
             }
             ppl
         };
+        // This writes the piece without hashing it on the way, so any partial
+        // in-memory hash of it no longer matches what is on disk.
+        self.piece_hashes.invalidate(piece);
 
         let mut download_time = None;
         for chunk in self.lengths.iter_chunk_infos(piece) {

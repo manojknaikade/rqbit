@@ -91,6 +91,7 @@ use crate::{
     peer_connection::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
+    piece_hasher::{PieceHashStates, PieceHashStats},
     piece_tracker::{AcquireRequest, AcquireResult, PieceTracker},
     session::CheckedIncomingConnection,
     session_stats::SessionStats,
@@ -190,6 +191,10 @@ pub struct TorrentStateLive {
     pub(crate) files: FileStorage,
 
     per_piece_locks: Vec<RwLock<()>>,
+
+    /// SHA-1 of each in-flight piece, fed as its chunks arrive in order, so a
+    /// complete piece needn't be read back from disk to be checked.
+    piece_hashes: PieceHashStates,
 
     stats: AtomicStats,
     lengths: Lengths,
@@ -292,6 +297,7 @@ impl TorrentStateLive {
             per_piece_locks: (0..lengths.total_pieces())
                 .map(|_| RwLock::new(()))
                 .collect(),
+            piece_hashes: PieceHashStates::new(lengths.total_pieces()),
             ratelimit_upload_tx,
         });
 
@@ -807,7 +813,11 @@ impl TorrentStateLive {
             .pieces
             .take()
             .context("bug: pausing already paused torrent")?;
-        // into_chunks() will requeue any in-flight pieces
+        // into_chunks() will requeue any in-flight pieces, so their partial hashes are stale.
+        for piece in piece_tracker.inflight_pieces() {
+            self.piece_hashes.invalidate(piece);
+        }
+        self.piece_hashes.log();
         let chunk_tracker = piece_tracker.into_chunks();
 
         Ok(TorrentStatePaused {
@@ -817,6 +827,23 @@ impl TorrentStateLive {
             chunk_tracker,
             streams: self.streams.clone(),
         })
+    }
+
+    /// Check a piece whose last chunk was just written.
+    ///
+    /// Uses the hash computed while the chunks arrived when there is one. If that
+    /// doesn't match, or there is none, the piece is read back from disk, so a bug
+    /// in the in-memory path costs a re-read, never a good piece thrown away.
+    fn verify_completed_piece(&self, piece: ValidPieceIndex) -> anyhow::Result<bool> {
+        let r = self.piece_hashes.verify_completed(&self.file_ops(), piece);
+        self.piece_hashes.maybe_log(1024);
+        r
+    }
+
+    /// Counters of the in-memory piece hashing: hits, disk fallbacks and mismatches.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn piece_hash_stats(&self) -> PieceHashStats {
+        self.piece_hashes.stats()
     }
 
     fn on_fatal_error(&self, e: anyhow::Error) -> anyhow::Result<()> {
@@ -1342,10 +1369,13 @@ impl PeerHandler {
                 // Release all pieces owned by this peer (fixes the bug where pieces
                 // could be in both queue_pieces AND inflight_pieces after peer death)
                 let released = g.get_pieces_mut()?.release_pieces_owned_by(self.addr);
-                if released > 0 {
+                for piece in released.iter().copied() {
+                    self.state.piece_hashes.invalidate(piece);
+                }
+                if !released.is_empty() {
                     trace!(
                         "peer dead, released {} in-flight pieces back to queue",
-                        released
+                        released.len()
                     );
                 }
 
@@ -1360,7 +1390,7 @@ impl PeerHandler {
                     );
                 }
 
-                if released > 0 || had_inflight {
+                if !released.is_empty() || had_inflight {
                     self.state.new_pieces_notify.notify_waiters();
                 }
             }
@@ -1523,6 +1553,10 @@ impl PeerHandler {
                     }
                     AcquireResult::Stolen { piece, from_peer } => {
                         debug!("stole piece {} from {}", piece, from_peer);
+                        // Still under the torrent lock: the old owner can't be writing (it
+                        // would hold the per-piece lock, and the steal checked that), and
+                        // from now on its chunks are dropped as not ours.
+                        self.state.piece_hashes.invalidate(piece);
                         // Store steal info to process after releasing peer lock to avoid deadlock
                         steal_info = Some((from_peer, piece));
                         Ok(Some(piece))
@@ -1966,6 +2000,14 @@ impl PeerHandler {
                         return state.on_fatal_error(e);
                     }
                 };
+                // We own the piece and hold its per-piece lock, so nobody can steal it
+                // meanwhile (a steal needs the write lock): no other write to it can
+                // interleave with this one.
+                state.piece_hashes.on_chunk_written(
+                    chunk_info.piece_index,
+                    chunk_info.offset,
+                    piece.data(),
+                );
             }
 
             let full_piece_download_time = {
@@ -1982,6 +2024,7 @@ impl PeerHandler {
                     Some(ChunkMarkingResult::PreviouslyCompleted) => {
                         // TODO: we might need to send cancellations here.
                         debug!("piece={} was done by someone else, ignoring", piece.index);
+                        state.piece_hashes.invalidate(chunk_info.piece_index);
                         return Ok(());
                     }
                     Some(ChunkMarkingResult::NotCompleted) => None,
@@ -2004,8 +2047,7 @@ impl PeerHandler {
             };
 
             match state
-                .file_ops()
-                .check_piece(chunk_info.piece_index)
+                .verify_completed_piece(chunk_info.piece_index)
                 .with_context(|| format!("error checking piece={index}"))?
             {
                 true => {

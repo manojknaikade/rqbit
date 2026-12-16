@@ -48,6 +48,15 @@ pub fn update_hash_from_file<Sha1: ISha1>(
     Ok(())
 }
 
+/// The largest read buffer used to hash pieces back from disk.
+const MAX_HASH_READ_BUF: usize = 1024 * 1024;
+
+/// Read buffer size for hashing a piece of `piece_len` bytes back from disk:
+/// the whole piece in one read up to [`MAX_HASH_READ_BUF`].
+pub(crate) fn hash_read_buf_len(piece_len: u32) -> usize {
+    std::cmp::min(piece_len as usize, MAX_HASH_READ_BUF)
+}
+
 pub(crate) struct FileOps<'a> {
     torrent: &'a ValidatedTorrentMetaV1Info<ByteBufOwned>,
     files: &'a dyn TorrentStorage,
@@ -107,7 +116,8 @@ impl<'a> FileOps<'a> {
 
         let mut current_file = file_iterator.next().context("empty input file list")?;
 
-        let mut read_buffer = vec![0u8; 65536];
+        let mut read_buffer =
+            vec![0u8; hash_read_buf_len(self.torrent.lengths().default_piece_length())];
 
         for piece_info in self.torrent.lengths().iter_piece_infos() {
             if pause_requested.load(Ordering::Relaxed) {
@@ -183,6 +193,22 @@ impl<'a> FileOps<'a> {
         Ok(have_pieces)
     }
 
+    pub fn piece_length(&self, piece_index: ValidPieceIndex) -> u32 {
+        self.torrent.lengths().piece_length(piece_index)
+    }
+
+    /// Whether `hash` is the expected SHA-1 of the piece.
+    pub fn compare_hash(
+        &self,
+        piece_index: ValidPieceIndex,
+        hash: [u8; 20],
+    ) -> anyhow::Result<bool> {
+        self.torrent
+            .info()
+            .compare_hash(piece_index.get(), hash)
+            .context("compare_hash() did not find the piece")
+    }
+
     pub fn check_piece(&self, piece_index: ValidPieceIndex) -> anyhow::Result<bool> {
         if cfg!(feature = "_disable_disk_write_net_benchmark") {
             return Ok(true);
@@ -191,7 +217,7 @@ impl<'a> FileOps<'a> {
         let mut h = Sha1::new();
         let piece_length = self.torrent.lengths().piece_length(piece_index);
         let mut absolute_offset = self.torrent.lengths().piece_offset(piece_index);
-        let mut buf = vec![0u8; std::cmp::min(65536, piece_length as usize)];
+        let mut buf = vec![0u8; hash_read_buf_len(piece_length)];
 
         let mut piece_remaining_bytes = piece_length as usize;
 
