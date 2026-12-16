@@ -1262,6 +1262,7 @@ mod tests {
     // In-order goes 0, N-1 (first and last), then 1, 2, 3, ...: with N = 40 and the
     // window W, the window is 0, 39, 1..=W-2.
     const IN_ORDER_N: u32 = 40;
+    #[allow(clippy::cast_possible_truncation)] // the window is a small constant
     const W_MID: u32 = IN_ORDER_RAREST_WINDOW as u32 - 2;
 
     #[test]
@@ -1540,7 +1541,7 @@ mod tests {
         let got = acquire_with(&mut tracker, &file_infos, None, &availability, |p| {
             !(1..=6).contains(&p.get())
         });
-        assert_eq!(got, Some(last as u32));
+        assert_eq!(got, Some(u32::try_from(last).unwrap()));
     }
 
     #[test]
