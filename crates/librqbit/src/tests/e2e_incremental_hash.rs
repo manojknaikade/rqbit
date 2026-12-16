@@ -8,6 +8,9 @@
 // For a rough measurement, set HASH_E2E_MB, HASH_E2E_PIECE_KB and HASH_E2E_SEEDERS
 // (more seeders mean steals, so the hit-rate assertion may fail) and run with
 // --nocapture: the test prints the counters.
+//
+// A second test downloads from a good seeder and a faulty one that sometimes sends
+// zeroes instead of data: corrupted pieces must be caught and downloaded again.
 
 use std::{
     io::IoSlice,
@@ -32,7 +35,9 @@ use crate::{
         BoxStorageFactory, StorageFactory, StorageFactoryExt, TorrentStorage,
         filesystem::FilesystemStorageFactory,
     },
-    tests::test_util::{create_default_random_dir_with_torrents, setup_test_logging},
+    tests::test_util::{
+        TestPeerMetadata, create_default_random_dir_with_torrents, setup_test_logging,
+    },
 };
 
 #[derive(Default)]
@@ -144,11 +149,13 @@ async fn start_seeder(
     torrent_bytes: bytes::Bytes,
     port: u16,
     id: usize,
+    peer: &TestPeerMetadata,
 ) -> anyhow::Result<(Arc<Session>, SocketAddr)> {
     let session = Session::new_with_opts(
         dir.to_owned(),
         SessionOptions {
             dht: None,
+            peer_id: Some(peer.as_peer_id()),
             listen: Some(ListenerOptions {
                 mode: ListenerMode::TcpOnly,
                 listen_addr: (Ipv4Addr::LOCALHOST, port).into(),
@@ -200,14 +207,17 @@ struct Outcome {
     pread_bytes: u64,
 }
 
-async fn download(num_seeders: usize, base_port: u16) -> anyhow::Result<Outcome> {
+async fn download(
+    seeder_peers: &[TestPeerMetadata],
+    base_port: u16,
+    total_kb: usize,
+    piece_len: u32,
+) -> anyhow::Result<Outcome> {
     setup_test_logging();
-    let total_mb = env_or("HASH_E2E_MB", 16);
-    let piece_len = env_or("HASH_E2E_PIECE_KB", 256) as u32 * 1024;
     let num_files = 4;
     let src = create_default_random_dir_with_torrents(
         num_files,
-        total_mb * 1024 * 1024 / num_files,
+        total_kb * 1024 / num_files,
         Some("rqbit_hash_e2e_src"),
     );
     let torrent = create_torrent(
@@ -222,9 +232,17 @@ async fn download(num_seeders: usize, base_port: u16) -> anyhow::Result<Outcome>
     let torrent_bytes = torrent.as_bytes()?;
 
     let mut seeders = Vec::new();
-    for i in 0..num_seeders {
-        seeders
-            .push(start_seeder(src.path(), torrent_bytes.clone(), base_port + i as u16, i).await?);
+    for (i, peer) in seeder_peers.iter().enumerate() {
+        seeders.push(
+            start_seeder(
+                src.path(),
+                torrent_bytes.clone(),
+                base_port + i as u16,
+                i,
+                peer,
+            )
+            .await?,
+        );
     }
 
     let root = tempfile::TempDir::with_prefix("rqbit_hash_e2e_dl")?;
@@ -287,12 +305,12 @@ async fn download(num_seeders: usize, base_port: u16) -> anyhow::Result<Outcome>
         pread_bytes: counts.pread_bytes.load(Ordering::Relaxed) - bytes_before,
     };
     println!(
-        "incremental hash e2e: {} MiB, {} KiB pieces, {} pieces, {} seeder(s): {:?}, \
+        "incremental hash e2e: {} KiB, {} KiB pieces, {} pieces, {} seeder(s): {:?}, \
          preads {} ({:.2}/piece), pread bytes {}, preads incl. initial check {}",
-        total_mb,
+        total_kb,
         piece_len / 1024,
         pieces,
-        num_seeders,
+        seeder_peers.len(),
         outcome.stats,
         outcome.preads,
         outcome.preads as f64 / pieces as f64,
@@ -323,9 +341,17 @@ async fn download(num_seeders: usize, base_port: u16) -> anyhow::Result<Outcome>
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_e2e_incremental_hash_in_order() {
-    let o = download(env_or("HASH_E2E_SEEDERS", 1), 15190)
-        .await
-        .unwrap();
+    let seeders: Vec<_> = (0..env_or("HASH_E2E_SEEDERS", 1))
+        .map(|_| TestPeerMetadata::good())
+        .collect();
+    let o = download(
+        &seeders,
+        15190,
+        env_or("HASH_E2E_MB", 16) * 1024,
+        env_or("HASH_E2E_PIECE_KB", 256) as u32 * 1024,
+    )
+    .await
+    .unwrap();
     let s = o.stats;
     assert_eq!(
         s.hits + s.fallbacks + s.memory_mismatches,
@@ -344,5 +370,36 @@ async fn test_e2e_incremental_hash_in_order() {
         "{} reads for {} fallbacks",
         o.preads,
         s.fallbacks
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "slow (30-45s): reconnect backoff after each bad piece is 10s"]
+async fn test_e2e_incremental_hash_rejects_corrupt_pieces() {
+    // An odd server_id makes the seeder send zeroes for ~5% of chunks (and drop
+    // the connection on ~5% of requests); see TestPeerMetadata. With only faulty
+    // seeders the bad chunks can't be replaced by a good seeder's copy first.
+    let seeders: Vec<_> = (1..16u8)
+        .step_by(2)
+        .map(|server_id| TestPeerMetadata {
+            server_id,
+            max_random_sleep_ms: 0,
+        })
+        .collect();
+    assert!(seeders.iter().all(|p| p.bad_data_probability() > 0.0));
+    // Every bad piece (and ~5% of requests) disconnects its peer for at least
+    // 10s of backoff, so use 8 seeders to keep some connected. Two-chunk pieces
+    // fail ~10% of the time; 64 of them make at least one bad piece near certain.
+    // download() checks the result equals the source.
+    let o = download(&seeders, 15200, 2048, 32 * 1024).await.unwrap();
+    let s = o.stats;
+    assert!(
+        s.memory_mismatches > 0,
+        "the faulty seeder should have sent at least one bad piece: {s:?}"
+    );
+    // Every piece passes once; each rejected attempt adds a mismatch or fallback.
+    assert!(
+        s.hits + s.fallbacks + s.memory_mismatches > o.pieces as u64,
+        "rejected pieces should be downloaded again: {s:?}"
     );
 }
