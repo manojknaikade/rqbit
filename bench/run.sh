@@ -16,6 +16,8 @@
 #   SEED_UPLOAD_LIMIT= bytes/s per seeding session
 #   LABEL=            name for the summary row (default: shape + args)
 #   SAMPLE_SECS=      if set, `sample` the leecher for this many seconds during run 1
+#   MAX_LOAD=4        before each run, wait (up to MAX_LOAD_WAIT s, default 1800) until the
+#                     1-minute load average is below this; the load at start is logged
 #
 # Each leecher runs under /usr/bin/time -l. Output dirs are deleted after each run.
 # One summary row per invocation is appended to bench/logs/summary.tsv.
@@ -91,10 +93,17 @@ grep -q SEED_READY "$SEEDLOG" || { echo "seeders not ready" >&2; exit 1; }
 # --- leecher runs ---
 STAMP=$(date +%Y%m%d-%H%M%S)
 RUNLOGS=()
+load1() { sysctl -n vm.loadavg | awk '{print $2}'; }
 for run in $(seq "$RUNS"); do
   rm -rf "$OUT"
+  waited=0
+  while awk -v l="$(load1)" -v m="${MAX_LOAD:-4}" 'BEGIN{exit !(l>=m)}' && ((waited < ${MAX_LOAD_WAIT:-1800})); do
+    sleep 5; waited=$((waited + 5))
+  done
+  echo "run $run: load1=$(load1) waited=${waited}s"
   LOG=$LOGS/$STAMP-$SHAPE-run$run.log
   RUNLOGS+=("$LOG")
+  echo "LOAD_AT_START $(load1)" >"$LOG.load"
   /usr/bin/time -l "$BIN" leech --torrent "$TORRENT" --out "$OUT" \
     --seed-port "$PORT" --seed-sessions "$SEEDERS" "$@" >"$LOG" 2>&1 &
   TPID=$!
@@ -116,6 +125,10 @@ label, features, summary, logs = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv
 rows = []
 for p in logs:
     t = open(p).read()
+    try:
+        load = float(open(p + ".load").read().split()[1])
+    except Exception:
+        load = float("nan")
     m = re.search(r"^RESULT (.*)$", t, re.M)
     r = dict(kv.split("=", 1) for kv in m.group(1).split())
     def tl(pat, conv=float):
@@ -127,10 +140,11 @@ for p in logs:
     r["vcsw"] = tl(r"^\s*(\d+)\s+voluntary context switches")
     r["ivcsw"] = tl(r"^\s*(\d+)\s+involuntary context switches")
     r["instr_g"] = tl(r"^\s*(\d+)\s+instructions retired") / 1e9
+    r["load1"] = load
     rows.append(r)
 cols = ["wall_s", "mb_s", "user", "sys", "vcsw", "ivcsw", "instr_g", "rss_mb",
         "pread_n", "pread_bytes", "pwrite_n", "pwrite_bytes", "zero_permit_pct",
-        "avg_busy_permits"]
+        "avg_busy_permits", "load1"]
 med = {c: statistics.median(float(r[c]) for r in rows) for c in cols}
 spread = (min(float(r["wall_s"]) for r in rows), max(float(r["wall_s"]) for r in rows))
 new = not os.path.exists(summary)
@@ -142,5 +156,5 @@ with open(summary, "a") as f:
 print(f"MEDIAN {label} [{features or '-'}] n={len(rows)} wall={med['wall_s']:.2f}s "
       f"({spread[0]:.2f}-{spread[1]:.2f}) {med['mb_s']:.0f} MB/s user={med['user']:.2f} sys={med['sys']:.2f} "
       f"ivcsw={med['ivcsw']:.0f} pread_n={med['pread_n']:.0f} pwrite_n={med['pwrite_n']:.0f} "
-      f"zero_permits={med['zero_permit_pct']:.2f}% busy={med['avg_busy_permits']:.2f}")
+      f"zero_permits={med['zero_permit_pct']:.2f}% busy={med['avg_busy_permits']:.2f} load1={med['load1']:.1f}")
 EOF
