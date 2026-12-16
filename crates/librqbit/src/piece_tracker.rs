@@ -77,7 +77,7 @@ where
 
 /// In in-order mode, how many of the next pieces (in download order) the peer has are
 /// considered; the rarest of them is taken. Small, so playback stays nearly sequential.
-pub const IN_ORDER_RAREST_WINDOW: usize = 8;
+pub const IN_ORDER_RAREST_WINDOW: usize = 16;
 
 fn availability_of(availability: &[AtomicU16], piece: ValidPieceIndex) -> u16 {
     availability
@@ -1041,15 +1041,19 @@ mod tests {
         }
     }
 
+    // In-order goes 0, N-1 (first and last), then 1, 2, 3, ...: with N = 40 and the
+    // window W, the window is 0, 39, 1..=W-2.
+    const IN_ORDER_N: u32 = 40;
+    const W_MID: u32 = IN_ORDER_RAREST_WINDOW as u32 - 2;
+
     #[test]
     fn test_in_order_takes_rarest_in_window() {
-        // In-order goes 0, 19 (first and last), then 1, 2, 3, ...: the window of 8
-        // is 0, 19, 1..=6. Piece 3 is the rarest in it; 15 is rarer but outside.
-        let mut tracker = PieceTracker::new(make_test_chunk_tracker(20));
-        let file_infos = make_test_file_infos(20);
-        let mut counts = [5u16; 20];
+        // Piece 3 is the rarest in the window; the piece just past it is rarer.
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(IN_ORDER_N));
+        let file_infos = make_test_file_infos(IN_ORDER_N);
+        let mut counts = [5u16; IN_ORDER_N as usize];
         counts[3] = 1;
-        counts[15] = 0;
+        counts[W_MID as usize + 1] = 0;
         let availability = avail(&counts);
         let got = acquire_with(&mut tracker, &file_infos, None, &availability, |_| true);
         assert_eq!(got, Some(3));
@@ -1057,17 +1061,17 @@ mod tests {
 
     #[test]
     fn test_in_order_window_ties_are_random() {
-        // All equally available: any of the window 0, 19, 1..=6 may come first, so
-        // peers in step don't all ask for the same piece.
-        let file_infos = make_test_file_infos(20);
-        let availability = avail(&[1; 20]);
-        let window = [0, 19, 1, 2, 3, 4, 5, 6];
+        // All equally available: any piece of the window may come first, so peers
+        // in step don't all ask for the same piece.
+        let file_infos = make_test_file_infos(IN_ORDER_N);
+        let availability = avail(&[1; IN_ORDER_N as usize]);
+        let in_window = |p: u32| p == 0 || p == IN_ORDER_N - 1 || (1..=W_MID).contains(&p);
         let mut firsts = HashSet::new();
         for _ in 0..40 {
-            let mut tracker = PieceTracker::new(make_test_chunk_tracker(20));
+            let mut tracker = PieceTracker::new(make_test_chunk_tracker(IN_ORDER_N));
             let got = acquire_with(&mut tracker, &file_infos, None, &availability, |_| true);
             let got = got.unwrap();
-            assert!(window.contains(&got), "{got}");
+            assert!(in_window(got), "{got}");
             firsts.insert(got);
         }
         assert!(firsts.len() > 1, "{firsts:?}");
@@ -1085,19 +1089,19 @@ mod tests {
 
     #[test]
     fn test_in_order_window_counts_only_pieces_peer_has() {
-        // The peer lacks 1..=6, so its window is 0, 19, 7..=12.
-        let mut tracker = PieceTracker::new(make_test_chunk_tracker(20));
-        let file_infos = make_test_file_infos(20);
-        let mut counts = [5u16; 20];
+        // The peer lacks 1..=6, so its window is 0, 39, 7..=W_MID+6.
+        let last = W_MID as usize + 6;
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(IN_ORDER_N));
+        let file_infos = make_test_file_infos(IN_ORDER_N);
+        let mut counts = [5u16; IN_ORDER_N as usize];
         counts[4] = 1; // rarest overall, but the peer doesn't have it
-        counts[12] = 2;
-        counts[13] = 2; // as rare, but past the window
+        counts[last] = 2;
+        counts[last + 1] = 2; // as rare, but past the window
         let availability = avail(&counts);
         let got = acquire_with(&mut tracker, &file_infos, None, &availability, |p| {
             !(1..=6).contains(&p.get())
         });
-        assert_eq!(got, Some(12));
-        assert_eq!(IN_ORDER_RAREST_WINDOW, 8);
+        assert_eq!(got, Some(last as u32));
     }
 
     #[test]
