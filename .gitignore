@@ -9,3 +9,6 @@
 .claude
 .serena/
 node_modules
+/bench/data/
+/bench/out/
+/bench/logs/
