@@ -41,9 +41,7 @@ impl Peer {
         connection_kind: ConnectionKind,
     ) -> Self {
         let state = PeerState::Live(LivePeerState::new(peer_id, tx, true, connection_kind));
-        for counter in [&counters.session_stats, &counters.stats] {
-            counter.inc(&state);
-        }
+        counters.on_enter_state(&state);
         Self {
             addr,
             state,
@@ -143,18 +141,15 @@ impl Peer {
     }
 
     pub fn destroy(self, counters: &PeerStates) {
-        for counter in [&counters.session_stats, &counters.stats] {
-            counter.dec(&self.state);
-        }
+        counters.on_leave_state(&self.state);
         if let (Some(addr), PeerState::Live(..)) = (self.outgoing_address, &self.state) {
             counters.live_outgoing_peers.write().remove(&addr);
         }
     }
 
     pub fn set_state(&mut self, new: PeerState, counters: &PeerStates) -> PeerState {
-        for counter in [&counters.session_stats, &counters.stats] {
-            counter.incdec(&self.state, &new);
-        }
+        counters.on_leave_state(&self.state);
+        counters.on_enter_state(&new);
         if let Some(addr) = self.outgoing_address {
             if matches!(&self.state, PeerState::Live(..)) {
                 counters.live_outgoing_peers.write().remove(&addr);

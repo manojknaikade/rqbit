@@ -137,6 +137,7 @@ impl TorrentStateLive {
             file_priorities,
             random_order: random_order.as_deref(),
             file_infos: &self.metadata.file_infos,
+            availability: self.peers.availability(),
             peer_has_piece: |_| true,
             peer_bitfield: None,
             can_steal: |_| false,

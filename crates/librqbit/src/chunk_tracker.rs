@@ -361,7 +361,7 @@ impl ChunkTracker {
     }
 
     /// The queued pieces of `range` that are set in `peer` (if given), in increasing order.
-    fn iter_queued_in<'a>(
+    pub(crate) fn iter_queued_in<'a>(
         &'a self,
         range: Range<usize>,
         peer: Option<&'a BS>,
@@ -376,6 +376,7 @@ impl ChunkTracker {
     ///
     /// `peer`, if given, is the peer's bitfield and must agree with `has`: the scan
     /// skips 64 pieces at a time where the two don't overlap. `has` is checked too.
+    #[cfg(test)]
     pub(crate) fn first_queued_piece(
         &self,
         file_priorities: &FilePriorities,
@@ -383,40 +384,50 @@ impl ChunkTracker {
         peer: Option<&BS>,
         has: impl Fn(ValidPieceIndex) -> bool,
     ) -> Option<ValidPieceIndex> {
-        let check = |id: usize| -> Option<ValidPieceIndex> {
+        self.iter_queued_pieces_for_peer(file_priorities, file_infos, peer, &has)
+            .next()
+    }
+
+    /// The pieces [`Self::iter_queued_pieces`] would give that the peer has, in the same
+    /// order, lazily: the middle of each file is scanned 64 pieces at a time.
+    ///
+    /// `peer`, if given, must agree with `has` (see [`Self::first_queued_piece`]).
+    pub(crate) fn iter_queued_pieces_for_peer<'a, H>(
+        &'a self,
+        file_priorities: &'a FilePriorities,
+        file_infos: &'a FileInfos,
+        peer: Option<&'a BS>,
+        has: &'a H,
+    ) -> impl Iterator<Item = ValidPieceIndex> + 'a
+    where
+        H: Fn(ValidPieceIndex) -> bool,
+    {
+        let check = move |id: usize| -> Option<ValidPieceIndex> {
             if !self.queue_pieces.get(id).is_some_and(|b| *b) {
                 return None;
             }
             let piece = self.lengths.validate_piece_index(id.try_into().ok()?)?;
             has(piece).then_some(piece)
         };
-        for (_, f) in file_priorities
+        file_priorities
             .iter()
             .filter_map(|p| Some((*p, file_infos.get(*p)?)))
             .filter(|(id, f)| self.per_file_bytes[*id] != f.len)
-        {
-            // Same order as FileInfo::iter_piece_priorities: first, last, then the middle.
-            let r = f.piece_range_usize();
-            if r.is_empty() {
-                continue;
-            }
-            if let Some(p) = check(r.start) {
-                return Some(p);
-            }
-            if r.len() >= 2
-                && let Some(p) = check(r.end - 1)
-            {
-                return Some(p);
-            }
-            if r.len() >= 3
-                && let Some(p) = self
-                    .iter_queued_in(r.start + 1..r.end - 1, peer)
-                    .find(|p| has(*p))
-            {
-                return Some(p);
-            }
-        }
-        None
+            .flat_map(move |(_, f)| {
+                // Same order as FileInfo::iter_piece_priorities: first, last, then the middle.
+                let r = f.piece_range_usize();
+                let first = if r.is_empty() { None } else { check(r.start) };
+                let last = if r.len() >= 2 { check(r.end - 1) } else { None };
+                let middle = if r.len() >= 3 {
+                    r.start + 1..r.end - 1
+                } else {
+                    0..0
+                };
+                first
+                    .into_iter()
+                    .chain(last)
+                    .chain(self.iter_queued_in(middle, peer).filter(move |p| has(*p)))
+            })
     }
 
     /// How many queued pieces of `range` the peer has. With `peer` given (it must agree
