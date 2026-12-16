@@ -8,7 +8,7 @@ use std::{
 use anyhow::bail;
 use librqbit_core::{Id20, crate_version, peer_id::generate_azereus_style};
 use parking_lot::RwLock;
-use rand::{Rng, RngExt, SeedableRng, rng};
+use rand::{Rng, SeedableRng};
 use tempfile::TempDir;
 use tracing::{info, trace};
 
@@ -67,8 +67,9 @@ impl TestPeerMetadata {
 
     pub fn as_peer_id(&self) -> Id20 {
         let mut peer_id = generate_azereus_style(*b"rQ", crate_version!());
+        // generate_azereus_style already randomises bytes 8..20; only the
+        // marker and metadata bytes below are fixed.
         peer_id.0[15..19].copy_from_slice(b"test");
-        rng().fill(&mut peer_id.0);
         peer_id.0[14] = self.server_id;
         peer_id.0[13] = self.max_random_sleep_ms;
         peer_id
