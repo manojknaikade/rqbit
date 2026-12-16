@@ -85,24 +85,22 @@ fn availability_of(availability: &[AtomicU16], piece: ValidPieceIndex) -> u16 {
         .map_or(0, |a| a.load(Ordering::Relaxed))
 }
 
-/// The rarest of the first `window` candidates. Ties go to the earliest, so with no
-/// availability data this is the first candidate.
+/// The rarest of the first `window` candidates, ties broken at random so that peers
+/// moving through the same window in step spread over different pieces (and then have
+/// something to trade). With no availability data this is the first candidate.
 fn rarest_in_window(
-    candidates: impl Iterator<Item = ValidPieceIndex>,
+    mut candidates: impl Iterator<Item = ValidPieceIndex>,
     availability: &[AtomicU16],
     window: usize,
 ) -> Option<ValidPieceIndex> {
-    let mut best: Option<(u16, ValidPieceIndex)> = None;
-    for piece in candidates.take(window) {
-        let count = availability_of(availability, piece);
-        if best.is_none_or(|(c, _)| count < c) {
-            best = Some((count, piece));
-            if count == 0 {
-                break;
-            }
-        }
+    if availability.is_empty() {
+        return candidates.next();
     }
-    best.map(|(_, p)| p)
+    let mut pick = RarestPick::default();
+    for piece in candidates.take(window) {
+        pick.offer(0, piece, availability);
+    }
+    pick.finish()
 }
 
 /// Picks, from the pieces offered, one with the lowest (rank, availability), uniformly
@@ -1053,13 +1051,36 @@ mod tests {
         counts[3] = 1;
         counts[15] = 0;
         let availability = avail(&counts);
-        let pick =
-            |t: &mut PieceTracker| acquire_with(t, &file_infos, None, &availability, |_| true);
-        assert_eq!(pick(&mut tracker), Some(3));
-        // Ties go to the earliest in order.
-        assert_eq!(pick(&mut tracker), Some(0));
-        assert_eq!(pick(&mut tracker), Some(19));
-        assert_eq!(pick(&mut tracker), Some(1));
+        let got = acquire_with(&mut tracker, &file_infos, None, &availability, |_| true);
+        assert_eq!(got, Some(3));
+    }
+
+    #[test]
+    fn test_in_order_window_ties_are_random() {
+        // All equally available: any of the window 0, 19, 1..=6 may come first, so
+        // peers in step don't all ask for the same piece.
+        let file_infos = make_test_file_infos(20);
+        let availability = avail(&[1; 20]);
+        let window = [0, 19, 1, 2, 3, 4, 5, 6];
+        let mut firsts = HashSet::new();
+        for _ in 0..40 {
+            let mut tracker = PieceTracker::new(make_test_chunk_tracker(20));
+            let got = acquire_with(&mut tracker, &file_infos, None, &availability, |_| true);
+            let got = got.unwrap();
+            assert!(window.contains(&got), "{got}");
+            firsts.insert(got);
+        }
+        assert!(firsts.len() > 1, "{firsts:?}");
+    }
+
+    #[test]
+    fn test_in_order_without_availability_keeps_order() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(20));
+        let file_infos = make_test_file_infos(20);
+        let got: Vec<u32> = (0..4)
+            .filter_map(|_| acquire_with(&mut tracker, &file_infos, None, &[], |_| true))
+            .collect();
+        assert_eq!(got, [0, 19, 1, 2]);
     }
 
     #[test]
