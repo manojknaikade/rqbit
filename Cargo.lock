@@ -3048,6 +3048,7 @@ dependencies = [
  "bitvec",
  "byteorder",
  "bytes",
+ "clap",
  "console-subscriber",
  "dashmap 6.2.1",
  "futures",

@@ -1114,7 +1114,7 @@ impl Session {
         let live: Vec<_> = self.with_torrents(|ts| ts.filter_map(|(_, t)| t.live()).collect());
         let mut dropped = 0;
         for t in live {
-            dropped += t.disconnect_peers_where(&blocked);
+            dropped += t.disconnect_peers_where(blocked);
         }
         info!(dropped, "ip filter replaced");
     }
@@ -1731,6 +1731,12 @@ impl Session {
         handle.update_only_files(only_files)?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
+    }
+
+    /// The spawner that limits concurrent blocking disk work (see
+    /// `SessionOptions::runtime_worker_threads`). Exposed so benchmarks can watch its permits.
+    pub fn blocking_spawner(&self) -> &BlockingSpawner {
+        &self.spawner
     }
 
     pub fn listen_addr(&self) -> Option<SocketAddr> {

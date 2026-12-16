@@ -58,6 +58,10 @@ impl IpRanges {
         self.v4.len + self.v6.len
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub async fn load_from_url(client: &reqwest::Client, url: &str) -> Result<Self> {
         let parsed_url = Url::parse(url).context("failed to parse URL")?;
 

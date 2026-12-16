@@ -940,4 +940,81 @@ mod tests {
         assert!(got[..5].iter().all(|p| (5..10).contains(p)), "{got:?}");
         assert!(got[5..].iter().all(|p| (0..5).contains(p)), "{got:?}");
     }
+    /// Picker microbenchmark (perf plan Step 0.7). Not a correctness test.
+    ///
+    /// 200k pieces in one file, the first half already done, 50 peers whose
+    /// bitfields each hold a random half of the pieces. Each pick asks for the next
+    /// peer in turn and keeps the piece (in flight), as a running download would.
+    /// Reports ns per `acquire_piece` in in-order and random mode.
+    ///
+    /// cargo test --release -p librqbit --lib bench_acquire_piece -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_acquire_piece() {
+        const NUM_PIECES: u32 = 200_000;
+        const NUM_PEERS: usize = 50;
+        const PICKS: u32 = 2_000;
+
+        fn setup() -> (PieceTracker, FileInfos) {
+            let piece_length = 16384u32;
+            let lengths =
+                Lengths::new(piece_length as u64 * NUM_PIECES as u64, piece_length).unwrap();
+            let bf_len = lengths.piece_bitfield_bytes();
+            let mut have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+            let mut selected = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+            for i in 0..NUM_PIECES as usize {
+                selected.set(i, true);
+                have.set(i, i < NUM_PIECES as usize / 2);
+            }
+            let file_infos = make_test_file_infos(NUM_PIECES);
+            let chunks =
+                ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap();
+            (PieceTracker::new(chunks), file_infos)
+        }
+
+        // Deterministic xorshift so every run sees the same bitfields.
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let peers: Vec<BF> = (0..NUM_PEERS)
+            .map(|_| {
+                let bytes: Vec<u8> = (0..(NUM_PIECES as usize).div_ceil(8))
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        x.to_le_bytes()[0]
+                    })
+                    .collect();
+                BF::from_boxed_slice(bytes.into_boxed_slice())
+            })
+            .collect();
+
+        for (mode, random) in [("in-order", None), ("random", Some(&[][..]))] {
+            let (mut tracker, file_infos) = setup();
+            let file_priorities = make_default_file_priorities(&file_infos);
+            let start = Instant::now();
+            let mut reserved = 0u32;
+            for i in 0..PICKS {
+                let bf = &peers[i as usize % NUM_PEERS];
+                let r = tracker.acquire_piece(AcquireRequest {
+                    peer: peer(u8::try_from(i as usize % NUM_PEERS).unwrap() + 1),
+                    peer_avg_time: None,
+                    priority_pieces: std::iter::empty(),
+                    file_priorities: &file_priorities,
+                    random_order: random,
+                    file_infos: &file_infos,
+                    peer_has_piece: |p: ValidPieceIndex| bf[p.get() as usize],
+                    can_steal: |_| true,
+                });
+                if matches!(r, AcquireResult::Reserved(_)) {
+                    reserved += 1;
+                }
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(reserved, PICKS);
+            println!(
+                "bench_acquire_piece {mode}: {:.0} ns/pick ({PICKS} picks, {NUM_PIECES} pieces, half done, {NUM_PEERS} peers)",
+                elapsed.as_nanos() as f64 / PICKS as f64
+            );
+        }
+    }
 }
