@@ -21,7 +21,7 @@ use peer_binary_protocol::Piece;
 use crate::{
     chunk_tracker::{ChunkMarkingResult, ChunkTracker},
     file_info::FileInfo,
-    type_aliases::{FileInfos, FilePriorities, PeerHandle},
+    type_aliases::{BS, FileInfos, FilePriorities, PeerHandle},
 };
 
 /// Tracks a piece currently being downloaded.
@@ -67,6 +67,10 @@ where
     pub file_infos: &'a FileInfos,
     /// Returns true if the peer has the given piece.
     pub peer_has_piece: P,
+    /// The peer's bitfield, if there is one. It must agree with `peer_has_piece`: the
+    /// queue scans AND it with the queue 64 pieces at a time. `None` checks
+    /// `peer_has_piece` on every queued piece instead.
+    pub peer_bitfield: Option<&'a BS>,
     /// Returns true if the piece can be stolen (e.g., not locked for writing).
     pub can_steal: S,
 }
@@ -159,17 +163,15 @@ impl PieceTracker {
             };
         }
 
-        // Then check naturally ordered queued pieces
-        // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight)
-        let queued: Vec<_> = self
-            .chunks
-            .iter_queued_pieces(req.file_priorities, req.file_infos)
-            .collect();
-
-        for piece in queued {
-            if (req.peer_has_piece)(piece) {
-                return self.reserve_piece(piece, req.peer);
-            }
+        // Then the first queued piece the peer has, in file order (queued pieces are
+        // never in-flight).
+        if let Some(piece) = self.chunks.first_queued_piece(
+            req.file_priorities,
+            req.file_infos,
+            req.peer_bitfield,
+            &req.peer_has_piece,
+        ) {
+            return self.reserve_piece(piece, req.peer);
         }
 
         // 3. Try steal with 3x threshold (moderately slow peer)
@@ -193,24 +195,49 @@ impl PieceTracker {
         S: Fn(ValidPieceIndex) -> bool,
     {
         use rand::RngExt;
-        let mut rng = rand::rng();
-        let mut best: Option<(u8, ValidPieceIndex)> = None;
-        let mut seen = 0u32;
-        for (file, piece) in self.chunks.iter_queued_pieces_with_file(req.file_infos) {
-            let rank = ranks.get(file).copied().unwrap_or(0);
-            if best.is_some_and(|(r, _)| rank > r) || !(req.peer_has_piece)(piece) {
+        let peer = req.peer_bitfield;
+        let has = &req.peer_has_piece;
+        let rank_of = |file: usize| ranks.get(file).copied().unwrap_or(0);
+        let count = |f: &FileInfo| {
+            self.chunks
+                .count_queued_in(f.piece_range_usize(), peer, has)
+        };
+
+        // Count the candidates of the lowest rank that has any. A piece shared by two
+        // files counts once for each.
+        let mut best: Option<(u8, u32)> = None;
+        for (file, f) in self.chunks.iter_unfinished_files(req.file_infos) {
+            let rank = rank_of(file);
+            if best.is_some_and(|(r, _)| rank > r) {
                 continue;
             }
-            if best.is_none_or(|(r, _)| rank < r) {
-                seen = 0;
+            let n = count(f);
+            best = match best {
+                _ if n == 0 => best,
+                Some((r, total)) if r == rank => Some((r, total + n)),
+                _ => Some((rank, n)),
+            };
+        }
+        let (rank, total) = best?;
+
+        // Then take the k-th of them, k uniform.
+        let mut k = rand::rng().random_range(0..total);
+        for (file, f) in self.chunks.iter_unfinished_files(req.file_infos) {
+            if rank_of(file) != rank {
+                continue;
             }
-            // Reservoir sampling: the n-th candidate replaces the pick with chance 1/n.
-            seen += 1;
-            if rng.random_range(0..seen) == 0 {
-                best = Some((rank, piece));
+            match self
+                .chunks
+                .nth_queued_in(f.piece_range_usize(), peer, has, k)
+            {
+                Ok(piece) => {
+                    debug_assert!(has(piece), "peer_bitfield disagrees with peer_has_piece");
+                    return Some(piece);
+                }
+                Err(n) => k -= n,
             }
         }
-        best.map(|(_, p)| p)
+        None
     }
 
     /// Reserve a piece: remove from queue, add to inflight.
@@ -446,6 +473,7 @@ mod tests {
             random_order: None,
             file_infos: &file_infos,
             peer_has_piece: |_| true, // Peer has all pieces
+            peer_bitfield: None,
             can_steal: |_| true,
         });
 
@@ -480,6 +508,7 @@ mod tests {
             random_order: None,
             file_infos: &file_infos,
             peer_has_piece: |p| p.get() >= 2,
+            peer_bitfield: None,
             can_steal: |_| true,
         });
 
@@ -509,6 +538,7 @@ mod tests {
             random_order: None,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
+            peer_bitfield: None,
             can_steal: |_| true,
         });
 
@@ -543,6 +573,7 @@ mod tests {
             random_order: None,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
+            peer_bitfield: None,
             can_steal: |_| true,
         });
 
@@ -572,6 +603,7 @@ mod tests {
             random_order: None,
             file_infos: &file_infos,
             peer_has_piece: |p| p == piece, // Only has the failed piece
+            peer_bitfield: None,
             can_steal: |_| true,
         });
 
@@ -602,6 +634,7 @@ mod tests {
             random_order: None,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
+            peer_bitfield: None,
             can_steal: |_| true,
         }) {
             AcquireResult::Reserved(p) => p,
@@ -615,6 +648,7 @@ mod tests {
             random_order: None,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
+            peer_bitfield: None,
             can_steal: |_| true,
         }) {
             AcquireResult::Reserved(p) => p,
@@ -630,6 +664,7 @@ mod tests {
             random_order: None,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
+            peer_bitfield: None,
             can_steal: |_| true,
         }) {
             AcquireResult::Reserved(p) => p,
@@ -670,6 +705,7 @@ mod tests {
             random_order: None,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
+            peer_bitfield: None,
             can_steal: |_| true,
         });
         tracker.acquire_piece(AcquireRequest {
@@ -680,6 +716,7 @@ mod tests {
             random_order: None,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
+            peer_bitfield: None,
             can_steal: |_| true,
         });
 
@@ -698,6 +735,7 @@ mod tests {
             random_order: None,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
+            peer_bitfield: None,
             can_steal: |_| true,
         });
 
@@ -737,6 +775,7 @@ mod tests {
             random_order: None,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
+            peer_bitfield: None,
             can_steal: |_| true,
         });
 
@@ -764,6 +803,7 @@ mod tests {
             random_order: None,
             file_infos: &file_infos,
             peer_has_piece: |_| false, // Peer has nothing
+            peer_bitfield: None,
             can_steal: |_| true,
         });
 
@@ -813,6 +853,7 @@ mod tests {
             random_order: None,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
+            peer_bitfield: None,
             can_steal: |_| true,
         }) {
             AcquireResult::Reserved(p) => {
@@ -830,6 +871,7 @@ mod tests {
             random_order: None,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
+            peer_bitfield: None,
             can_steal: |_| true,
         }) {
             AcquireResult::Reserved(p) => {
@@ -853,6 +895,7 @@ mod tests {
             random_order: None,
             file_infos: &file_infos,
             peer_has_piece: |p| p.get() == 4, // Peer B only has piece 4
+            peer_bitfield: None,
             can_steal: |_| true,
         });
 
@@ -903,6 +946,7 @@ mod tests {
             random_order: Some(ranks),
             file_infos,
             peer_has_piece: |_| true,
+            peer_bitfield: None,
             can_steal: |_| false,
         }) {
             AcquireResult::Reserved(p) => Some(p.get()),
@@ -939,5 +983,323 @@ mod tests {
             std::iter::from_fn(|| acquire_random(&mut tracker, &file_infos, &[1, 0])).collect();
         assert!(got[..5].iter().all(|p| (5..10).contains(p)), "{got:?}");
         assert!(got[5..].iter().all(|p| (0..5).contains(p)), "{got:?}");
+    }
+
+    /// A random multi-file torrent: file sizes from 0 to a few hundred pieces, files
+    /// that share a piece at their boundary, some files unselected, random done pieces.
+    fn random_torrent(rng: &mut rand::rngs::SmallRng) -> (PieceTracker, FileInfos) {
+        use rand::RngExt;
+        let piece_length = 1024u32;
+        let mut offset = 0u64;
+        let mut file_infos = Vec::new();
+        for i in 0..rng.random_range(1..8usize) {
+            let len = match rng.random_range(0..6) {
+                0 => 0,
+                1 => rng.random_range(1..=piece_length as u64),
+                2 => rng.random_range(1..4 * piece_length as u64),
+                _ => rng.random_range(1..300 * piece_length as u64),
+            };
+            let start = u32::try_from(offset / piece_length as u64).unwrap();
+            let end = u32::try_from((offset + len).div_ceil(piece_length as u64)).unwrap();
+            file_infos.push(crate::file_info::FileInfo {
+                relative_filename: format!("f{i}").into(),
+                offset_in_torrent: offset,
+                len,
+                piece_range: start..end.max(start),
+                attrs: Default::default(),
+            });
+            offset += len;
+        }
+        let lengths = Lengths::new(offset.max(1), piece_length).unwrap();
+        let selected_files: Vec<bool> = file_infos.iter().map(|_| rng.random_bool(0.8)).collect();
+        let selected = crate::chunk_tracker::compute_selected_pieces(
+            &lengths,
+            |id| selected_files[id],
+            &file_infos,
+        );
+        let done = rng.random_range(0.0..1.0);
+        let mut have =
+            BF::from_boxed_slice(vec![0u8; lengths.piece_bitfield_bytes()].into_boxed_slice());
+        for i in 0..lengths.total_pieces() as usize {
+            have.set(i, rng.random_bool(done));
+        }
+        let chunks = ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap();
+        (PieceTracker::new(chunks), file_infos)
+    }
+
+    /// A random peer bitfield, sometimes shorter than the torrent.
+    fn random_peer_bitfield(rng: &mut rand::rngs::SmallRng, pieces: usize) -> BF {
+        use rand::RngExt;
+        let density = rng.random_range(0.0..1.0);
+        let bits = if rng.random_bool(0.2) {
+            rng.random_range(0..=pieces)
+        } else {
+            pieces
+        };
+        let mut bf = BF::from_boxed_slice(vec![0u8; bits.div_ceil(8)].into_boxed_slice());
+        for i in 0..bits {
+            bf.set(i, rng.random_bool(density));
+        }
+        bf
+    }
+
+    #[test]
+    fn test_in_order_pick_matches_old_order() {
+        use rand::{RngExt, SeedableRng, rngs::SmallRng};
+        for seed in 0..300 {
+            let mut rng = SmallRng::seed_from_u64(seed);
+            let (mut tracker, file_infos) = random_torrent(&mut rng);
+            let pieces = tracker.chunks().get_lengths().total_pieces() as usize;
+            // Priorities: a shuffled subset of the files, sometimes with a bad index.
+            let mut file_priorities: FilePriorities = (0..file_infos.len())
+                .filter(|_| rng.random_bool(0.9))
+                .collect();
+            for i in (1..file_priorities.len()).rev() {
+                file_priorities.swap(i, rng.random_range(0..=i));
+            }
+            if rng.random_bool(0.1) {
+                file_priorities.push(file_infos.len() + 3);
+            }
+
+            // Keep picking (each pick stays in flight) and compare every pick.
+            for step in 0..400 {
+                let bf = random_peer_bitfield(&mut rng, pieces);
+                let has = |p: ValidPieceIndex| bf.get(p.get() as usize).is_some_and(|b| *b);
+                let expected = tracker
+                    .chunks()
+                    .iter_queued_pieces(&file_priorities, &file_infos)
+                    .find(|p| has(*p));
+                for peer_bitfield in [None, Some(&*bf)] {
+                    let got = tracker.chunks().first_queued_piece(
+                        &file_priorities,
+                        &file_infos,
+                        peer_bitfield,
+                        has,
+                    );
+                    assert_eq!(
+                        got,
+                        expected,
+                        "seed {seed} step {step} bitfield {}",
+                        peer_bitfield.is_some()
+                    );
+                }
+                let result = tracker.acquire_piece(AcquireRequest {
+                    peer: peer(1),
+                    peer_avg_time: None,
+                    priority_pieces: std::iter::empty(),
+                    file_priorities: &file_priorities,
+                    random_order: None,
+                    file_infos: &file_infos,
+                    peer_has_piece: has,
+                    peer_bitfield: Some(&bf),
+                    can_steal: |_| false,
+                });
+                match (result, expected) {
+                    (AcquireResult::Reserved(p), Some(e)) => assert_eq!(p, e, "seed {seed}"),
+                    (AcquireResult::NoneAvailable, None) => {}
+                    (r, e) => panic!("seed {seed}: got {r:?}, expected {e:?}"),
+                }
+                // Now and then a piece in flight fails its hash and goes back to the queue.
+                if rng.random_bool(0.1) {
+                    let p = tracker.inflight_pieces().next();
+                    if let Some(p) = p {
+                        tracker.take_inflight(p);
+                        tracker.mark_piece_hash_failed(p);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_count_and_nth_queued_with_and_without_bitfield() {
+        use rand::{RngExt, SeedableRng, rngs::SmallRng};
+        for seed in 0..200 {
+            let mut rng = SmallRng::seed_from_u64(seed);
+            let (tracker, file_infos) = random_torrent(&mut rng);
+            let chunks = tracker.chunks();
+            let pieces = chunks.get_lengths().total_pieces() as usize;
+            let bf = random_peer_bitfield(&mut rng, pieces);
+            let has = |p: ValidPieceIndex| bf.get(p.get() as usize).is_some_and(|b| *b);
+            let start = rng.random_range(0..=pieces);
+            let end = rng.random_range(start..=pieces);
+            let expected: Vec<_> = (start..end)
+                .filter_map(|i| {
+                    chunks
+                        .get_lengths()
+                        .validate_piece_index(i.try_into().unwrap())
+                })
+                .filter(|p| has(*p))
+                .filter(|p| {
+                    chunks
+                        .iter_queued_pieces_with_file(&file_infos)
+                        .any(|(_, q)| q == *p)
+                })
+                .collect();
+            for peer_bitfield in [None, Some(&*bf)] {
+                let n = chunks.count_queued_in(start..end, peer_bitfield, has);
+                assert_eq!(n as usize, expected.len(), "seed {seed}");
+                for (k, e) in expected.iter().enumerate() {
+                    let got =
+                        chunks.nth_queued_in(start..end, peer_bitfield, has, k.try_into().unwrap());
+                    assert_eq!(got, Ok(*e), "seed {seed} k {k}");
+                }
+                assert_eq!(
+                    chunks.nth_queued_in(start..end, peer_bitfield, has, n),
+                    Err(n)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_random_order_picks_only_lowest_rank() {
+        use rand::{RngExt, SeedableRng, rngs::SmallRng};
+        for seed in 0..200 {
+            let mut rng = SmallRng::seed_from_u64(seed);
+            let (mut tracker, file_infos) = random_torrent(&mut rng);
+            let pieces = tracker.chunks().get_lengths().total_pieces() as usize;
+            // Sometimes shorter than the file list: missing entries are rank 0.
+            let ranks: Vec<u8> = (0..rng.random_range(0..=file_infos.len()))
+                .map(|_| rng.random_range(0..3))
+                .collect();
+            let file_priorities = make_default_file_priorities(&file_infos);
+            for _ in 0..50 {
+                let bf = random_peer_bitfield(&mut rng, pieces);
+                let has = |p: ValidPieceIndex| bf.get(p.get() as usize).is_some_and(|b| *b);
+                // Brute force: the candidates of the lowest rank that has any.
+                let candidates: Vec<(u8, ValidPieceIndex)> = tracker
+                    .chunks()
+                    .iter_queued_pieces_with_file(&file_infos)
+                    .filter(|(_, p)| has(*p))
+                    .map(|(f, p)| (ranks.get(f).copied().unwrap_or(0), p))
+                    .collect();
+                let lowest = candidates.iter().map(|(r, _)| *r).min();
+                let use_bitfield = rng.random_bool(0.5);
+                let result = tracker.acquire_piece(AcquireRequest {
+                    peer: peer(1),
+                    peer_avg_time: None,
+                    priority_pieces: std::iter::empty(),
+                    file_priorities: &file_priorities,
+                    random_order: Some(&ranks),
+                    file_infos: &file_infos,
+                    peer_has_piece: has,
+                    peer_bitfield: use_bitfield.then_some(&*bf),
+                    can_steal: |_| false,
+                });
+                match (result, lowest) {
+                    (AcquireResult::Reserved(p), Some(lowest)) => assert!(
+                        candidates.contains(&(lowest, p)),
+                        "seed {seed}: {p} is not a rank {lowest} candidate"
+                    ),
+                    (AcquireResult::NoneAvailable, None) => {}
+                    (r, l) => panic!("seed {seed}: got {r:?}, lowest rank {l:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_random_order_is_uniform() {
+        // Rank 0 file b (pieces 5..10); the peer has 6, 8 and 9 of them.
+        let (mut tracker, file_infos) = two_file_setup();
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let mut bf = BF::from_boxed_slice(vec![0u8; 2].into_boxed_slice());
+        for i in [0, 1, 6, 8, 9] {
+            bf.set(i, true);
+        }
+        let mut counts = [0u32; 10];
+        for use_bitfield in [false, true] {
+            for _ in 0..3000 {
+                let result = tracker.acquire_piece(AcquireRequest {
+                    peer: peer(1),
+                    peer_avg_time: None,
+                    priority_pieces: std::iter::empty(),
+                    file_priorities: &file_priorities,
+                    random_order: Some(&[1, 0]),
+                    file_infos: &file_infos,
+                    peer_has_piece: |p| bf[p.get() as usize],
+                    peer_bitfield: use_bitfield.then_some(&*bf),
+                    can_steal: |_| false,
+                });
+                let AcquireResult::Reserved(p) = result else {
+                    panic!("{result:?}");
+                };
+                counts[p.get() as usize] += 1;
+                tracker.take_inflight(p);
+                tracker.mark_piece_hash_failed(p);
+            }
+        }
+        for (piece, n) in counts.iter().enumerate() {
+            if [6, 8, 9].contains(&piece) {
+                assert!((1700..2300).contains(n), "piece {piece}: {counts:?}");
+            } else {
+                assert_eq!(*n, 0, "piece {piece}: {counts:?}");
+            }
+        }
+    }
+
+    /// Microbenchmark: ns per `acquire_piece` on 200k pieces, half of them done, for 50
+    /// peers that each have a random half. Each pick is put back so the queue stays
+    /// the same. Run with
+    /// `cargo test --release -p librqbit piece_tracker -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_acquire_piece() {
+        use rand::{RngExt, SeedableRng, rngs::SmallRng};
+        const PIECES: u32 = 200_000;
+        const PEERS: usize = 50;
+        const PICKS: usize = 2_000;
+
+        let mut rng = SmallRng::seed_from_u64(42);
+        let random_half = |rng: &mut SmallRng| {
+            let mut bf =
+                BF::from_boxed_slice(vec![0u8; (PIECES as usize).div_ceil(8)].into_boxed_slice());
+            for i in 0..PIECES as usize {
+                bf.set(i, rng.random_bool(0.5));
+            }
+            bf
+        };
+
+        let piece_length = 16384u32;
+        let lengths = Lengths::new(piece_length as u64 * PIECES as u64, piece_length).unwrap();
+        let file_infos = make_test_file_infos(PIECES);
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let have = random_half(&mut rng);
+        let mut selected =
+            BF::from_boxed_slice(vec![0u8; lengths.piece_bitfield_bytes()].into_boxed_slice());
+        selected.fill(true);
+        let chunks = ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap();
+        let mut tracker = PieceTracker::new(chunks);
+        let peers: Vec<BF> = (0..PEERS).map(|_| random_half(&mut rng)).collect();
+
+        for (mode, ranks) in [("in-order", None), ("random", Some(&[][..]))] {
+            let mut total = Duration::ZERO;
+            for i in 0..PICKS {
+                let bf = &peers[i % PEERS];
+                let start = Instant::now();
+                let result = tracker.acquire_piece(AcquireRequest {
+                    peer: peer(1),
+                    peer_avg_time: None,
+                    priority_pieces: std::iter::empty(),
+                    file_priorities: &file_priorities,
+                    random_order: ranks,
+                    file_infos: &file_infos,
+                    peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
+                    peer_bitfield: Some(bf),
+                    can_steal: |_| false,
+                });
+                total += start.elapsed();
+                let AcquireResult::Reserved(piece) = result else {
+                    panic!("expected a piece, got {result:?}");
+                };
+                tracker.take_inflight(piece);
+                tracker.mark_piece_hash_failed(piece);
+            }
+            println!(
+                "bench_acquire_piece {mode}: {} ns per pick ({PIECES} pieces, {PEERS} peers, {PICKS} picks)",
+                total.as_nanos() / PICKS as u128
+            );
+        }
     }
 }

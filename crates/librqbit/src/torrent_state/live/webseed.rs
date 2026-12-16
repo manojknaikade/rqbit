@@ -138,6 +138,7 @@ impl TorrentStateLive {
             random_order: random_order.as_deref(),
             file_infos: &self.metadata.file_infos,
             peer_has_piece: |_| true,
+            peer_bitfield: None,
             can_steal: |_| false,
         });
         Ok(match result {

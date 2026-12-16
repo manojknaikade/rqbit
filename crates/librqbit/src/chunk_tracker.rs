@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, ops::Range};
 
 use anyhow::Context;
 use buffers::ByteBuf;
@@ -147,6 +147,68 @@ pub(crate) fn compute_selected_pieces(
     bf
 }
 
+/// A bitfield with, if it starts on a byte (every bitfield here does), its whole
+/// bytes, so that words can be read 8 bytes at once.
+#[derive(Clone, Copy)]
+struct Words<'a> {
+    bits: &'a BS,
+    bytes: &'a [u8],
+}
+
+impl<'a> Words<'a> {
+    fn new(bits: &'a BS) -> Self {
+        let bytes = match bits.domain() {
+            bitvec::domain::Domain::Region {
+                head: None, body, ..
+            } => body,
+            _ => &[],
+        };
+        Self { bits, bytes }
+    }
+
+    /// Bits `base..base + 64` as a word, bit `base` in bit 63. `base` is a multiple
+    /// of 64; bits past the end are 0.
+    fn load(&self, base: usize) -> u64 {
+        if let Some(bytes) = self.bytes.get(base / 8..base / 8 + 8) {
+            return u64::from_be_bytes(bytes.try_into().unwrap());
+        }
+        let len = self.bits.len();
+        if base >= len {
+            return 0;
+        }
+        let n = (len - base).min(64);
+        use bitvec::field::BitField;
+        self.bits[base..base + n].load_be::<u64>() << (64 - n)
+    }
+}
+
+/// The bits of the word at `base` that are in `range`.
+fn range_mask(base: usize, range: &Range<usize>) -> u64 {
+    let lo = range.start.saturating_sub(base);
+    let hi = range.end.saturating_sub(base).min(64);
+    if lo >= hi {
+        return 0;
+    }
+    let below_hi = if hi == 64 {
+        u64::MAX
+    } else {
+        !(u64::MAX >> hi)
+    };
+    (u64::MAX >> lo) & below_hi
+}
+
+/// The set bits of `word`, counted from bit 63 (offset 0) down.
+fn iter_word_bits(mut word: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if word == 0 {
+            return None;
+        }
+        let offset = word.leading_zeros();
+        word &= !(1u64 << (63 - offset));
+        Some(offset as usize)
+    })
+}
+
 #[derive(Debug)]
 pub enum ChunkMarkingResult {
     PreviouslyCompleted,
@@ -233,6 +295,9 @@ impl ChunkTracker {
         hns
     }
 
+    /// Queued pieces in download order, one bit at a time. The picker uses
+    /// [`Self::first_queued_piece`]; this stays as the reference order for its tests.
+    #[allow(dead_code)]
     pub(crate) fn iter_queued_pieces<'a>(
         &'a self,
         file_priorities: &'a FilePriorities,
@@ -250,6 +315,7 @@ impl ChunkTracker {
 
     /// Like [`Self::iter_queued_pieces`], with the file each piece is in. A piece
     /// shared by two files comes once for each.
+    #[allow(dead_code)]
     pub(crate) fn iter_queued_pieces_with_file<'a>(
         &'a self,
         file_infos: &'a FileInfos,
@@ -262,6 +328,149 @@ impl ChunkTracker {
             .filter(|(_, p)| self.queue_pieces[*p])
             .filter_map(|(id, p)| Some((id, p.try_into().ok()?)))
             .filter_map(|(id, p)| Some((id, self.lengths.validate_piece_index(p)?)))
+    }
+
+    /// The files that aren't fully downloaded, with their index.
+    pub(crate) fn iter_unfinished_files<'a>(
+        &'a self,
+        file_infos: &'a FileInfos,
+    ) -> impl Iterator<Item = (usize, &'a FileInfo)> + 'a {
+        file_infos
+            .iter()
+            .enumerate()
+            .filter(|(id, f)| self.per_file_bytes[*id] != f.len)
+    }
+
+    /// The pieces of `range` that are queued and, if `peer` is given, set in it,
+    /// 64 at a time: `(base, word)`, where bit 63 of `word` is piece `base`.
+    fn queued_words<'a>(
+        &'a self,
+        range: Range<usize>,
+        peer: Option<&'a BS>,
+    ) -> impl Iterator<Item = (usize, u64)> + 'a {
+        let end = range.end.min(self.queue_pieces.len());
+        let queue = Words::new(&self.queue_pieces);
+        let peer = peer.map(Words::new);
+        (range.start & !63..end).step_by(64).map(move |base| {
+            let mut word = queue.load(base) & range_mask(base, &range);
+            if let Some(peer) = peer {
+                word &= peer.load(base);
+            }
+            (base, word)
+        })
+    }
+
+    /// The queued pieces of `range` that are set in `peer` (if given), in increasing order.
+    fn iter_queued_in<'a>(
+        &'a self,
+        range: Range<usize>,
+        peer: Option<&'a BS>,
+    ) -> impl Iterator<Item = ValidPieceIndex> + 'a {
+        self.queued_words(range, peer)
+            .flat_map(|(start, word)| iter_word_bits(word).map(move |bit| start + bit))
+            .filter_map(|id| self.lengths.validate_piece_index(id.try_into().ok()?))
+    }
+
+    /// The first piece [`Self::iter_queued_pieces`] would give that the peer has, found
+    /// without walking the queue one bit at a time.
+    ///
+    /// `peer`, if given, is the peer's bitfield and must agree with `has`: the scan
+    /// skips 64 pieces at a time where the two don't overlap. `has` is checked too.
+    pub(crate) fn first_queued_piece(
+        &self,
+        file_priorities: &FilePriorities,
+        file_infos: &FileInfos,
+        peer: Option<&BS>,
+        has: impl Fn(ValidPieceIndex) -> bool,
+    ) -> Option<ValidPieceIndex> {
+        let check = |id: usize| -> Option<ValidPieceIndex> {
+            if !self.queue_pieces.get(id).is_some_and(|b| *b) {
+                return None;
+            }
+            let piece = self.lengths.validate_piece_index(id.try_into().ok()?)?;
+            has(piece).then_some(piece)
+        };
+        for (_, f) in file_priorities
+            .iter()
+            .filter_map(|p| Some((*p, file_infos.get(*p)?)))
+            .filter(|(id, f)| self.per_file_bytes[*id] != f.len)
+        {
+            // Same order as FileInfo::iter_piece_priorities: first, last, then the middle.
+            let r = f.piece_range_usize();
+            if r.is_empty() {
+                continue;
+            }
+            if let Some(p) = check(r.start) {
+                return Some(p);
+            }
+            if r.len() >= 2
+                && let Some(p) = check(r.end - 1)
+            {
+                return Some(p);
+            }
+            if r.len() >= 3
+                && let Some(p) = self
+                    .iter_queued_in(r.start + 1..r.end - 1, peer)
+                    .find(|p| has(*p))
+            {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    /// How many queued pieces of `range` the peer has. With `peer` given (it must agree
+    /// with `has`) this is a popcount per 64 pieces and `has` isn't called.
+    pub(crate) fn count_queued_in(
+        &self,
+        range: Range<usize>,
+        peer: Option<&BS>,
+        has: impl Fn(ValidPieceIndex) -> bool,
+    ) -> u32 {
+        match peer {
+            Some(_) => self
+                .queued_words(range, peer)
+                .map(|(_, w)| w.count_ones())
+                .sum(),
+            // Piece indices are u32, so the count fits.
+            None => self
+                .iter_queued_in(range, None)
+                .filter(|p| has(*p))
+                .fold(0, |n, _| n + 1),
+        }
+    }
+
+    /// The `n`-th (from 0) of the pieces [`Self::count_queued_in`] counts, or if there
+    /// are only `n` or fewer, how many there are.
+    pub(crate) fn nth_queued_in(
+        &self,
+        range: Range<usize>,
+        peer: Option<&BS>,
+        has: impl Fn(ValidPieceIndex) -> bool,
+        n: u32,
+    ) -> Result<ValidPieceIndex, u32> {
+        let mut seen = 0u32;
+        if peer.is_none() {
+            for p in self.iter_queued_in(range, None).filter(|p| has(*p)) {
+                if seen == n {
+                    return Ok(p);
+                }
+                seen += 1;
+            }
+            return Err(seen);
+        }
+        for (base, word) in self.queued_words(range, peer) {
+            let ones = word.count_ones();
+            if n - seen < ones {
+                let id = base + iter_word_bits(word).nth((n - seen) as usize).unwrap_or(0);
+                return self
+                    .lengths
+                    .validate_piece_index(id.try_into().map_err(|_| seen)?)
+                    .ok_or(seen);
+            }
+            seen += ones;
+        }
+        Err(seen)
     }
 
     pub(crate) fn is_piece_have(&self, id: ValidPieceIndex) -> bool {

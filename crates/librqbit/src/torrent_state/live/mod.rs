@@ -1509,6 +1509,7 @@ impl PeerHandler {
                     random_order: random_order.as_deref(),
                     file_infos: &self.state.metadata.file_infos,
                     peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
+                    peer_bitfield: Some(bf),
                     can_steal: |p| {
                         self.state.per_piece_locks[p.get_usize()]
                             .try_write()
