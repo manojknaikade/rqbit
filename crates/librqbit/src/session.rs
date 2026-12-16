@@ -1114,7 +1114,7 @@ impl Session {
         let live: Vec<_> = self.with_torrents(|ts| ts.filter_map(|(_, t)| t.live()).collect());
         let mut dropped = 0;
         for t in live {
-            dropped += t.disconnect_peers_where(&blocked);
+            dropped += t.disconnect_peers_where(blocked);
         }
         info!(dropped, "ip filter replaced");
     }
